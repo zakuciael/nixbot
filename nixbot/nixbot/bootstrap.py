@@ -10,6 +10,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from datetime import timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import asyncpg
@@ -252,7 +253,10 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
     # Normalize SQLAlchemy/asyncpg-style URLs before *both* consumers;
     # apply_migrations chokes on the +asyncpg scheme just like the pool.
     dsn = _resolve_dsn(config).replace("postgresql+asyncpg://", "postgresql://")
-    await apply_migrations(dsn)
+    # In standby the active instance still owns the schema.
+    marker = os.getenv("NIXBOT_ACTIVE_FILE")
+    if not marker:
+        await apply_migrations(dsn)
     pool = await asyncpg.create_pool(dsn)
 
     forges = _forge_clients(config, pool)
@@ -511,6 +515,77 @@ async def _serve(app: FastAPI, configs: list[uvicorn.Config]) -> None:
 async def run_service(config: Config) -> None:
     service, app = await build_service(config)
 
+    marker = os.getenv("NIXBOT_ACTIVE_FILE")
+    if not marker:
+        await _run_workers(config, service, app)
+        return
+
+    # Start serving before promotion. The old instance can still be draining.
+    # An operator-owned marker authorises takeover. A separate DB session
+    # fences concurrent consumers even if two instances see a marker.
+    async def own_workers() -> None:
+        permit = Path(marker)
+        while True:
+            while not await asyncio.to_thread(permit.is_file):  # noqa: ASYNC110
+                await asyncio.sleep(2)
+            async with service.pool.acquire() as conn:
+                await conn.execute("SELECT pg_advisory_lock(772748951)")
+                lost = asyncio.Event()
+
+                def terminated(_: object, event: asyncio.Event = lost) -> None:
+                    event.set()
+
+                conn.add_termination_listener(terminated)
+                try:
+                    if not await asyncio.to_thread(permit.is_file):
+                        continue
+                    await apply_migrations(
+                        _resolve_dsn(config).replace(
+                            "postgresql+asyncpg://", "postgresql://"
+                        )
+                    )
+                    await _run_workers(config, service, app, lost)
+                finally:
+                    if not conn.is_closed():
+                        conn.remove_termination_listener(terminated)
+                        await conn.execute("SELECT pg_advisory_unlock(772748951)")
+
+    web = asyncio.create_task(_serve(app, _uvicorn_configs(config, app)))
+    owner = asyncio.create_task(own_workers())
+    try:
+        done, _ = await asyncio.wait((web, owner), return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        owner.cancel()
+        web.cancel()
+        await asyncio.gather(owner, web, return_exceptions=True)
+        service.pool.terminate()
+
+
+async def _wait_for_drain(
+    service: CIService, dispatcher: asyncio.Task, lost: asyncio.Event
+) -> None:
+    while not lost.is_set():
+        if dispatcher.done():
+            dispatcher.result()
+            if not await service.pool.fetchval(
+                "SELECT EXISTS(SELECT FROM work_queue WHERE status = 'running') "
+                "OR EXISTS(SELECT FROM upload_queue)"
+            ):
+                logger.info("worker queue drained")
+                return
+        try:
+            await asyncio.wait_for(lost.wait(), timeout=1)
+        except TimeoutError:
+            continue
+    msg = "lost dispatcher ownership"
+    raise RuntimeError(msg)
+
+
+async def _run_workers(
+    config: Config, service: CIService, app: FastAPI, lost: asyncio.Event | None = None
+) -> None:
     # Before the dispatcher starts: settling later would requeue work
     # that a running dispatcher legitimately claimed in the meantime.
     await WorkQueue(service.pool).settle_interrupted()
@@ -545,7 +620,10 @@ async def run_service(config: Config) -> None:
         poller.start()
 
     try:
-        await _serve(app, _uvicorn_configs(config, app))
+        if lost is None:
+            await _serve(app, _uvicorn_configs(config, app))
+        else:
+            await _wait_for_drain(service, tasks[-1], lost)
     finally:
         if poller is not None:
             await poller.stop()
@@ -560,4 +638,5 @@ async def run_service(config: Config) -> None:
         await service.aclose()
         # Drop connections without waiting: a clean close would block
         # shutdown on whatever the cancelled tasks still hold.
-        service.pool.terminate()
+        if lost is None:
+            service.pool.terminate()
