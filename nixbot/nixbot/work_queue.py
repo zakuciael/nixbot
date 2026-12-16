@@ -36,6 +36,7 @@ class WorkItem:
 class WorkQueue:
     def __init__(self, pool: asyncpg.Pool) -> None:
         self.pool = pool
+        self.admitted: list[int] | None = None
 
     async def enqueue(
         self,
@@ -76,7 +77,11 @@ class WorkQueue:
         )
 
     async def _claim_row(self) -> q.ClaimNextWorkItemRow | None:
-        return await q.claim_next_work_item(self.pool)
+        return await q.claim_next_work_item(
+            self.pool,
+            restricted=self.admitted is not None,
+            admitted=self.admitted or [],
+        )
 
     async def finish(self, item_id: int, *, error: str | None = None) -> None:
         await q.finish_work_item(

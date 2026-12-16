@@ -36,6 +36,7 @@ UPDATE work_queue SET status = 'running', claimed_at = now()
 WHERE id = (
     SELECT id FROM work_queue w
     WHERE w.status = 'pending'
+      AND (NOT sqlc.arg(restricted)::boolean OR w.kind = 'report' OR w.id = ANY(sqlc.arg(admitted)::bigint[]))
       AND (w.not_before IS NULL OR w.not_before <= now())
       AND NOT EXISTS (
         SELECT 1 FROM work_queue r

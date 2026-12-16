@@ -65,6 +65,7 @@ UPDATE work_queue SET status = 'running', claimed_at = now()
 WHERE id = (
     SELECT id FROM work_queue w
     WHERE w.status = 'pending'
+      AND (NOT $1::boolean OR w.kind = 'report' OR w.id = ANY($2::bigint[]))
       AND (w.not_before IS NULL OR w.not_before <= now())
       AND NOT EXISTS (
         SELECT 1 FROM work_queue r
@@ -143,8 +144,8 @@ async def enqueue_effect_items(conn: ConnectionLike, *, build_id: int, kind: str
     await conn.execute(ENQUEUE_EFFECT_ITEMS, build_id, kind, names, dedup_keys)
 
 
-async def claim_next_work_item(conn: ConnectionLike) -> ClaimNextWorkItemRow | None:
-    row = await conn.fetchrow(CLAIM_NEXT_WORK_ITEM)
+async def claim_next_work_item(conn: ConnectionLike, *, restricted: bool, admitted: collections.abc.Sequence[int]) -> ClaimNextWorkItemRow | None:
+    row = await conn.fetchrow(CLAIM_NEXT_WORK_ITEM, restricted, admitted)
     if row is None:
         return None
     return ClaimNextWorkItemRow(id_=row[0], kind=row[1], dedup_key=row[2], payload=row[3], attempts=row[4])

@@ -72,3 +72,26 @@ async def test_settle_interrupted_requeues(pool: asyncpg.Pool) -> None:
         "SELECT count(*) FROM work_queue WHERE status = 'failed'"
     )
     assert superseded == 1
+
+
+async def test_pressure_keeps_heavy_work_pending(pool: asyncpg.Pool) -> None:
+    queue = WorkQueue(pool)
+    await queue.enqueue("change", "heavy")
+    await queue.enqueue("report", "light")
+    queue.admitted = []
+    report = await queue.claim_next()
+    assert report
+    assert report.kind == "report"
+    assert await queue.claim_next() is None
+    await queue.enqueue("effect", "small")
+    small = await pool.fetchval("SELECT id FROM work_queue WHERE dedup_key = 'small'")
+    queue.admitted = [small]
+    item = await queue.claim_next()
+    assert item
+    assert item.id == small
+    await queue.finish(item.id)
+    queue.admitted = None
+    change = await queue.claim_next()
+    assert change
+    assert change.kind == "change"
+    assert change.attempts == 0

@@ -10,10 +10,12 @@ import contextlib
 import dataclasses
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from fnmatch import fnmatch
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import approval, db, discovery, restart_dispatch, schedule_runner
@@ -50,6 +52,7 @@ from .recovery import (
 )
 from .repos import repo_info
 from .schedules import DueEffect, ScheduledEffectsStore
+from .storage import Storage
 from .webhooks import (
     ChangeRequest,
     CheckRerequested,
@@ -598,8 +601,18 @@ class CIService:
     async def work_loop(self) -> None:
         """Single dispatcher: claims queued intent and executes it."""
         queue = WorkQueue(self.pool)
-        while True:
+        storage = Storage(self) if os.getenv("NIXBOT_PRIVATE_STORE") else None
+        heavy = None
+        permit = os.getenv("NIXBOT_ACTIVE_FILE")
+        while not permit or await asyncio.to_thread(Path(permit).is_file):
             try:
+                if storage:
+                    queue.admitted = []
+                    if heavy is None or heavy.done():
+                        try:
+                            queue.admitted = await storage.admitted()
+                        except Exception:
+                            logger.exception("private storage unavailable")
                 item = await queue.claim_next()
             except Exception:
                 logger.exception("work claim failed")
@@ -609,7 +622,10 @@ class CIService:
                     await asyncio.wait_for(self._work_event.wait(), timeout=5)
                 self._work_event.clear()
                 continue
-            self._spawn(self._execute_work(queue, item))
+            task = self._spawn(self._execute_work(queue, item))
+            if storage and item.kind != "report":
+                heavy = task
+                self._spawn(storage.measure(item, task))
 
     async def drain_work(self) -> None:
         """Execute claimable work to completion (tests)."""
