@@ -36,6 +36,7 @@ from .memory import calculate_eval_workers
 from .models import CacheStatus, NixEvalJobSuccess
 from .nix_eval import EvalError, EvalResult, EvalSettings
 from .post_build import build_props, run_post_build_steps
+from .project_cache import project_cache_args
 from .repo_config import BranchConfig
 from .store_token import store_token_file
 from .workload_identity import identity_from_event
@@ -560,7 +561,14 @@ async def build_attributes(  # noqa: PLR0913
     if failed_build_cache is not None and not cache_failures:
         failed_build_cache = _ReadOnlyFailedBuildCache(failed_build_cache)
     scheduler = JobScheduler(
-        _OrchestratorExecutor(o, event, build, worktree_path, cancel_event),
+        _OrchestratorExecutor(
+            o,
+            event,
+            build,
+            worktree_path,
+            cancel_event,
+            await project_cache_args(o, event.repo),
+        ),
         o.config.build_systems,
         failed_build_cache=failed_build_cache,
         build_url=f"{o.config.url}/repos/{event.repo.forge}/{event.repo.name}/builds/{build.number}",
@@ -643,19 +651,21 @@ class _OrchestratorExecutor:
     steps, gcroots, outputs, and writes the attribute completion as one
     transactional write."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         orchestrator: Orchestrator,
         event: ChangeEvent,
         build: BuildRecord,
         worktree_path: Path,
         cancel_event: asyncio.Event,
+        cache_args: tuple[str, ...],
     ) -> None:
         self.o = orchestrator
         self.event = event
         self.build_record = build
         self.worktree_path = worktree_path
         self.cancel_event = cancel_event
+        self.cache_args = cache_args
 
     async def build(self, job: NixEvalJobSuccess) -> BuildOutcome:
         try:
@@ -746,6 +756,7 @@ class _OrchestratorExecutor:
                     self.worktree_path,
                     attr_cancel,
                     on_start=mark_building,
+                    cache_args=self.cache_args,
                     on_built=on_built if self.o.uploaders else None,
                     identity=identity_from_event(
                         self.event, "build", self.build_record.id_

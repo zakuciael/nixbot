@@ -112,6 +112,7 @@ class FakeEvalRunner:
 class FakeExecutor:
     outcomes: dict[str, BuildOutcome] = field(default_factory=dict)
     built: list[str] = field(default_factory=list)
+    received_caches: list[tuple[str, ...]] = field(default_factory=list)
     # When set, builds wait on this gate (for in-flight tests).
     gate: asyncio.Event | None = None
     started: asyncio.Event = field(default_factory=asyncio.Event)
@@ -126,10 +127,12 @@ class FakeExecutor:
         on_start: Callable[[], Awaitable[bool]] | None = None,
         on_built: Callable[[str], None] | None = None,
         identity: EffectIdentity | None = None,
+        cache_args: tuple[str, ...] = (),
     ) -> BuildOutcome:
         if on_start is not None and not await on_start():
             return BuildOutcome.cancelled
         self.built.append(job.attr)
+        self.received_caches.append(cache_args)
         self.started.set()
         if self.gate is not None:
             await self.gate.wait()
@@ -2625,3 +2628,30 @@ async def test_reuse_with_missing_output_still_post_processes(
     assert await pool.fetchval(
         "SELECT count(*) FROM work_queue WHERE kind = 'refresh-schedules'"
     )
+
+
+@pytest.mark.skipif(shutil.which("nix") is None, reason="nix not installed")
+async def test_pr_inherits_default_branch_caches(
+    make_env: EnvFactory, upstream: Path
+) -> None:
+    (upstream / "nixbot.toml").write_text('flake_dir = "sub"\n')
+    (upstream / "sub").mkdir()
+    flake = upstream / "sub/flake.nix"
+    flake.write_text(
+        '{ outputs = _: {}; nixConfig.extra-substituters = ["https://approved.test"]; }'
+    )
+    base = add_commit(upstream, "approved")
+    git(upstream, "checkout", "-b", "pr")
+    flake.write_text(
+        '{ outputs = _: {}; nixConfig.extra-substituters = ["https://pr.test"]; }'
+    )
+    head = add_commit(upstream, "override")
+    git(upstream, "checkout", "main")
+    executor = FakeExecutor()
+    o, _, repo = await make_env(FakeEvalRunner([mk_job("a")]), executor, "caches")
+    await o.handle_change_event(
+        ChangeEvent(repo, "main", head, pr_number=9, base_sha=base)
+    )
+    assert executor.received_caches == [
+        ("--option", "extra-substituters", "https://approved.test")
+    ]

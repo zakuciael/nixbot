@@ -118,6 +118,7 @@ class AttributeExecutor(Protocol):
         on_start: Callable[[], Awaitable[bool]] | None = None,
         on_built: Callable[[str], None] | None = None,
         identity: EffectIdentity | None = None,
+        cache_args: tuple[str, ...] = (),
     ) -> BuildOutcome: ...
 
 

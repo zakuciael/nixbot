@@ -373,7 +373,10 @@ def build_installables(job: NixEvalJobSuccess) -> list[str]:
 
 
 def build_nix_command(
-    job: NixEvalJobSuccess, settings: BuildSettings, out_link: Path
+    job: NixEvalJobSuccess,
+    settings: BuildSettings,
+    out_link: Path,
+    cache_args: tuple[str, ...] = (),
 ) -> list[str]:
     return [
         "nix",
@@ -397,6 +400,7 @@ def build_nix_command(
         "extra-experimental-features",
         "nix-command flakes",
         "--accept-flake-config",
+        *cache_args,
         *settings.extra_args,
         *(
             ["--store", settings.store.url, "--eval-store", "auto"]
@@ -809,6 +813,7 @@ class NixBuildExecutor:
         on_start: Callable[[], Awaitable[bool]] | None = None,
         on_built: Callable[[str], None] | None = None,
         identity: EffectIdentity | None = None,
+        cache_args: tuple[str, ...] = (),
     ) -> BuildOutcome:
         """Run `nix build` for one attribute, with one automatic retry
         on transient errors (suppressed when cancellation is requested).
@@ -853,7 +858,7 @@ class NixBuildExecutor:
             if on_start is not None and not await on_start():
                 return BuildOutcome.cancelled
             outcome, transient = await self._run_once(
-                job, log_writer, cwd, cancel_event, on_built, identity
+                job, log_writer, cwd, cancel_event, on_built, identity, cache_args
             )
             if outcome == BuildOutcome.failure and transient:
                 if cancel_event.is_set():
@@ -865,7 +870,7 @@ class NixBuildExecutor:
                     b"\n\nnixbot: transient error detected, retrying once\n\n"
                 )
                 outcome, _ = await self._run_once(
-                    job, log_writer, cwd, cancel_event, on_built, identity
+                    job, log_writer, cwd, cancel_event, on_built, identity, cache_args
                 )
             return outcome
         finally:
@@ -894,11 +899,12 @@ class NixBuildExecutor:
         cancel_event: asyncio.Event,
         on_built: Callable[[str], None] | None = None,
         identity: EffectIdentity | None = None,
+        cache_args: tuple[str, ...] = (),
     ) -> tuple[BuildOutcome, bool]:
         if cancel_event.is_set():
             return BuildOutcome.cancelled, False
         out_link = cwd / f"result-{safe_attr_filename(job.attr)}"
-        cmd = build_nix_command(job, self.settings, out_link)
+        cmd = build_nix_command(job, self.settings, out_link, cache_args)
         async with self._store_env(identity) as env:
             return await self._run_nix(
                 cmd, env, job, log_writer, cwd, cancel_event, on_built
