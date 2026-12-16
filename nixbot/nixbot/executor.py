@@ -929,9 +929,22 @@ class NixBuildExecutor:
 
         capture = StructuredCapture(on_built=on_built)
         log_writer.capture = capture
-        pump_task = asyncio.create_task(
-            _pump_output(proc.stdout, output_tail, log_writer, capture)
-        )
+
+        async def pump(stream: asyncio.StreamReader) -> None:
+            try:
+                await _pump_output(stream, output_tail, log_writer, capture)
+            except Exception:
+                # A failed log write must not leave Nix blocked on stdout
+                # while its daemon holds the GC lock. Process.wait() itself
+                # can block until a paused asyncio pipe is drained.
+                async def drain() -> None:
+                    while await stream.read(64 * 1024):
+                        pass
+
+                await asyncio.gather(group.reap(), drain())
+                raise
+
+        pump_task = asyncio.create_task(pump(proc.stdout))
         cancel_task = asyncio.create_task(cancel_event.wait())
         try:
             wait_task = asyncio.ensure_future(proc.wait())
@@ -943,7 +956,7 @@ class NixBuildExecutor:
             timed_out = not done
             if wait_task not in done:  # cancel requested or timeout
                 await group.reap()
-            await pump_task
+            await asyncio.shield(pump_task)
             if timed_out:
                 await log_writer.write(
                     f"\n\nnixbot: build timed out after "
@@ -967,20 +980,16 @@ class NixBuildExecutor:
             tail_text = b"".join(output_tail).decode(errors="replace")
             return BuildOutcome.failure, is_transient_error(tail_text)
         finally:
+            # Keep draining during hard cancellation. A failed pump must
+            # never bypass reaping or mask the original cancellation.
+            await group.reap()
+            await asyncio.gather(pump_task, return_exceptions=True)
             # Terminate live viewers even on the cancel/timeout paths;
             # idempotent with the close in _finalize_container.
             capture.close()
             cancel_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await cancel_task
-            if proc.returncode is None:
-                # Hard cancel of the surrounding task: the nix process
-                # group must not outlive the build (cancel_event covers
-                # only the cooperative path).
-                pump_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await pump_task
-                await group.reap()
 
 
 def container_path(log_path: Path) -> Path:

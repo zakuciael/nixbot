@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import os
 import stat
+import sys
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -1077,3 +1079,57 @@ cat "$FARM_TOKEN" >> {seen}; echo >> {seen}
     assert claims["aud"] == "nix-farm"
     assert claims["sub"] == "repo:github:acme/widgets:ref:refs/heads/main"
     assert not list(tmp_path.glob("nixbot-token-*"))
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_log_error_reaps_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    runner = NixBuildExecutor(FairScheduler(1), BuildSettings(log_dir=tmp_path))
+    writer = LogWriter(path=tmp_path / "log.zst")
+    child = """
+import os
+with open('pid', 'w') as f:
+    f.write(str(os.getpid()))
+while True:
+    os.write(1, b'x' * 4095 + b'\\n')
+"""
+
+    async def fail_write(self: LogWriter, data: bytes) -> None:
+        # Force backpressure before failing the log sink.
+        await asyncio.sleep(0.1)
+        if cancel:
+            task.cancel()
+        raise OSError(errno.ENOSPC, "disk full")
+
+    monkeypatch.setattr(executor_mod, "STREAM_LIMIT", 8192)
+    monkeypatch.setattr(LogWriter, "write", fail_write)
+    task = asyncio.create_task(
+        runner._run_nix(  # noqa: SLF001
+            [sys.executable, "-c", child],
+            None,
+            mk_job(),
+            writer,
+            tmp_path,
+            asyncio.Event(),
+            None,
+        )
+    )
+    try:
+        done, _ = await asyncio.wait({task}, timeout=5)
+        assert done, "executor hung"
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(OSError, match="disk full"):
+                await task
+    finally:
+        pid = int((tmp_path / "pid").read_text())
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            os.kill(pid, 9)
+            pytest.fail("build child leaked")
