@@ -418,6 +418,15 @@ in
       '';
     };
 
+    expireGcRoots = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Expire unrefreshed output roots after 90 days. Disable this only
+        when another policy manages retention based on storage pressure.
+      '';
+    };
+
     outputsPath = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
@@ -1059,6 +1068,10 @@ in
       wantedBy = [ "sockets.target" ];
       socketConfig = {
         ListenStream = if cfg.nginx.enable then webUnixSocket else cfg.port;
+        # Dependency failures during PostgreSQL recovery can otherwise
+        # leave the socket permanently failed after a burst of requests.
+        TriggerLimitIntervalSec = lib.mkDefault 0;
+        TriggerLimitBurst = lib.mkDefault 0;
         # nginx connects as group member.
         SocketUser = "nixbot";
         SocketGroup = "nixbot";
@@ -1284,9 +1297,8 @@ in
 
     systemd.tmpfiles.rules = [
       "d /nix/var/nix/gcroots/per-user/nixbot 0755 nixbot nixbot - -"
-      # Drop gc-roots of builds that have not been refreshed in 90 days.
-      "e /nix/var/nix/gcroots/per-user/nixbot/* - - - 90d -"
     ]
+    ++ lib.optional cfg.expireGcRoots "e /nix/var/nix/gcroots/per-user/nixbot/* - - - 90d -"
     ++ lib.optionals (cfg.outputsPath != null) [
       "d ${cfg.outputsPath} 0755 nixbot nixbot - -"
       # Recursively fix ownership so files created by a previous service user
